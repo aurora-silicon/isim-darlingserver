@@ -63,7 +63,8 @@ DarlingServer::Log DarlingServer::Call::rpcReplyLog("replies");
 // x86Sim (Speed 36): opt-in RPC counters for the mach_msg fast-path study. On while the file
 // $X86SIM_SCRATCH/ds-rpcstats.on exists (checked once a second); every second with traffic, one line of
 // per-call-number counts and mach_msg shapes is appended to $X86SIM_SCRATCH/ds-rpcstats.log. Slots 400-449 count
-// memory-entry work (duct-tape memory.c, X86SIM_MSTAT), 450-459 S2C calls (thread.cpp).
+// memory-entry work (duct-tape memory.c, X86SIM_MSTAT), 450-459 S2C calls (thread.cpp), 460-499 the main loop
+// (server.cpp: waits, spin looks and what woke it), 467/468 get_executable_path of the caller itself / of another process.
 #include <atomic>
 #include <ctime>
 #include <unistd.h>
@@ -84,6 +85,155 @@ extern "C" void x86sim_rpcstat_slot(unsigned slot) {
 extern "C" void x86sim_rpcstat_add(unsigned slot, unsigned long n) {
 	if (x86sim_rpcstats_on && slot < 512) x86sim_calls[slot] += n;
 }
+// Cumulative per-call latency (arrival in callFromMessage to the reply leaving _sendReply: server time, including any
+// wait for a message or semaphore) and per-process call counts, while the stats are on. Every second with traffic,
+// $X86SIM_SCRATCH/ds-rpcstats.sum is rewritten with the totals since the stats came on (or since the last reset:
+// creating $X86SIM_SCRATCH/ds-rpcstats.reset zeroes them; the server deletes the file). Nothing is allocated, timed or
+// counted while the stats are off.
+#include <mutex>
+#include <unordered_map>
+#include <string>
+#include <fstream>
+#include <algorithm>
+#include <vector>
+namespace {
+	constexpr int kLatBuckets = 320; // 8 exact buckets below 8 ns, then 8 sub-buckets per power of two
+	struct LatStats {
+		std::atomic<uint64_t> n[512];
+		std::atomic<uint64_t> sumNs[512];
+		std::atomic<uint64_t> maxNs[512];
+		std::atomic<uint32_t> hist[512][kLatBuckets];
+	};
+	struct PidStats {
+		uint64_t calls = 0;
+		uint64_t ns = 0;
+		std::string name;
+		std::unordered_map<unsigned, uint64_t> byCall;
+	};
+	LatStats* latStats = nullptr;
+	uint64_t slotCum[512];
+	std::mutex pidLock;
+	std::unordered_map<int, PidStats> pidStats;
+	uint64_t statsSince = 0;
+
+	int latBucket(uint64_t ns) {
+		if (ns < 8) return (int)ns;
+		int e = 63 - __builtin_clzll(ns);
+		int b = 8 + (e - 3) * 8 + (int)((ns >> (e - 3)) & 7);
+		return std::min(b, kLatBuckets - 1);
+	}
+	uint64_t latBucketLow(int b) {
+		if (b < 8) return b;
+		int e = (b - 8) / 8 + 3, m = (b - 8) % 8;
+		return (uint64_t)(8 + m) << (e - 3);
+	}
+	uint64_t nowNs() {
+		timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+		return (uint64_t)ts.tv_sec * 1000000000ull + ts.tv_nsec;
+	}
+	std::string procName(int pid) {
+		// the executable mldr runs: argv[0] once mldr has rewritten it, else comm
+		std::ifstream f("/proc/" + std::to_string(pid) + "/cmdline");
+		std::string a0;
+		std::getline(f, a0, '\0');
+		if (!a0.empty()) {
+			auto slash = a0.rfind('/');
+			return slash == std::string::npos ? a0 : a0.substr(slash + 1);
+		}
+		std::ifstream c("/proc/" + std::to_string(pid) + "/comm");
+		std::string comm;
+		std::getline(c, comm);
+		return comm;
+	}
+	void statsReset() {
+		if (latStats) memset((void*)latStats, 0, sizeof(*latStats));
+		memset(slotCum, 0, sizeof(slotCum));
+		std::lock_guard g(pidLock);
+		pidStats.clear();
+		statsSince = nowNs();
+	}
+	void statsWriteSummary(const std::string& path) {
+		if (!latStats) return;
+		std::string tmp = path + ".tmp";
+		FILE* f = fopen(tmp.c_str(), "w");
+		if (!f) return;
+		uint64_t now = nowNs();
+		uint64_t total = 0, totalNs = 0;
+		std::vector<unsigned> order;
+		for (unsigned i = 0; i < 512; i++) {
+			if (latStats->n[i]) { order.push_back(i); total += latStats->n[i]; totalNs += latStats->sumNs[i]; }
+		}
+		std::sort(order.begin(), order.end(), [](unsigned a, unsigned b) { return latStats->n[a] > latStats->n[b]; });
+		fprintf(f, "# darlingserver rpcstats pid=%d window=%.3fs calls=%llu server_ns=%llu\n", (int)getpid(),
+			(now - statsSince) / 1e9, (unsigned long long)total, (unsigned long long)totalNs);
+		fprintf(f, "# call\tnumber\tcount\ttotal_us\tmean_us\tp50_us\tp99_us\tmax_us\n");
+		for (unsigned i: order) {
+			uint64_t n = latStats->n[i], acc = 0, p50 = 0, p99 = 0;
+			bool have50 = false;
+			for (int b = 0; b < kLatBuckets; b++) {
+				acc += latStats->hist[i][b];
+				if (!have50 && acc * 2 >= n) { p50 = latBucketLow(b); have50 = true; }
+				if (acc * 100 >= n * 99) { p99 = latBucketLow(b); break; }
+			}
+			const char* name = dserver_callnum_to_string((dserver_callnum_t)i);
+			fprintf(f, "call\t%s\t%u\t%llu\t%.1f\t%.2f\t%.2f\t%.2f\t%.1f\n", name ? name + (strncmp(name, "dserver_callnum_", 16) ? 0 : 16) : "?", i,
+				(unsigned long long)n, latStats->sumNs[i] / 1e3, latStats->sumNs[i] / 1e3 / n, p50 / 1e3, p99 / 1e3,
+				latStats->maxNs[i] / 1e3);
+		}
+		std::lock_guard g(pidLock);
+		std::vector<std::pair<int, PidStats*>> procs;
+		for (auto& [pid, ps]: pidStats) {
+			if (ps.name.empty() || ps.name == "mldr" || ps.name == "xpcproxy_sim") {
+				// the executable darlingserver knows (a daemon's argv[0] still says xpcproxy_sim after its exec)
+				std::string nm;
+				if (auto proc = DarlingServer::processRegistry().lookupEntryByID(pid)) {
+					nm = (*proc)->executablePath();
+					auto slash = nm.rfind('/');
+					if (slash != std::string::npos) nm = nm.substr(slash + 1);
+				}
+				if (nm.empty()) nm = procName(pid);
+				if (!nm.empty()) ps.name = nm;
+			}
+			procs.push_back({pid, &ps});
+		}
+		std::sort(procs.begin(), procs.end(), [](auto& a, auto& b) { return a.second->calls > b.second->calls; });
+		fprintf(f, "# proc\thost_pid\tname\tcalls\tserver_us\ttop calls\n");
+		for (auto& [pid, ps]: procs) {
+			std::vector<std::pair<unsigned, uint64_t>> top(ps->byCall.begin(), ps->byCall.end());
+			std::sort(top.begin(), top.end(), [](auto& a, auto& b) { return a.second > b.second; });
+			fprintf(f, "proc\t%d\t%s\t%llu\t%.1f\t", pid, ps->name.c_str(), (unsigned long long)ps->calls, ps->ns / 1e3);
+			for (size_t k = 0; k < top.size() && k < 5; k++) {
+				const char* name = dserver_callnum_to_string((dserver_callnum_t)top[k].first);
+				fprintf(f, "%s%s:%llu", k ? "," : "", name ? name + 16 : "?", (unsigned long long)top[k].second);
+			}
+			fprintf(f, "\n");
+		}
+		fprintf(f, "# slot\tindex\tcount (arrivals by number, 400+ memory entries, 450+ S2C, 460+ server loop)\n");
+		for (int i = 0; i < 512; i++) {
+			if (slotCum[i]) fprintf(f, "slot\t%d\t%llu\n", i, (unsigned long long)slotCum[i]);
+		}
+		fclose(f);
+		rename(tmp.c_str(), path.c_str());
+	}
+}
+
+void DarlingServer::Call::_statsReplied() const {
+	if (!latStats) return;
+	unsigned num = _header.number;
+	if (num >= 512) return;
+	uint64_t d = nowNs() - _statsT0;
+	latStats->n[num].fetch_add(1, std::memory_order_relaxed);
+	latStats->sumNs[num].fetch_add(d, std::memory_order_relaxed);
+	uint64_t m = latStats->maxNs[num].load(std::memory_order_relaxed);
+	while (d > m && !latStats->maxNs[num].compare_exchange_weak(m, d)) {}
+	latStats->hist[num][latBucket(d)].fetch_add(1, std::memory_order_relaxed);
+	std::lock_guard g(pidLock);
+	auto& ps = pidStats[_statsHostPid];
+	ps.calls++;
+	ps.ns += d;
+	ps.byCall[num]++;
+}
+
 static void x86sim_rpcstats_tick(unsigned number) {
 	static std::atomic<int64_t> last{0};
 	timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -99,11 +249,26 @@ static void x86sim_rpcstats_tick(unsigned number) {
 			logPath = dir + "/ds-rpcstats.log";
 		}
 		x86sim_rpcstats_on = access(onPath.c_str(), F_OK) == 0;
+		static std::string sumPath, resetPath;
+		if (sumPath.empty()) {
+			sumPath = onPath.substr(0, onPath.size() - 3) + ".sum";
+			resetPath = onPath.substr(0, onPath.size() - 3) + ".reset";
+		}
+		if (x86sim_rpcstats_on && !latStats) {
+			latStats = static_cast<LatStats*>(calloc(1, sizeof(LatStats)));
+			statsSince = nowNs();
+		}
+		if (x86sim_rpcstats_on && access(resetPath.c_str(), F_OK) == 0) {
+			unlink(resetPath.c_str());
+			statsReset();
+			for (auto& c: x86sim_calls) c.store(0);
+		}
 		if (was) {
+			statsWriteSummary(sumPath);
 			FILE* f = fopen(logPath.c_str(), "a");
 			if (f) {
 				fprintf(f, "t=%lld pid=%d calls", (long long)sec, (int)getpid());
-				for (int i = 0; i < 512; i++) { uint64_t c = x86sim_calls[i].exchange(0); if (c) fprintf(f, " %d:%llu", i, (unsigned long long)c); }
+				for (int i = 0; i < 512; i++) { uint64_t c = x86sim_calls[i].exchange(0); slotCum[i] += c; if (c) fprintf(f, " %d:%llu", i, (unsigned long long)c); }
 				fprintf(f, " | shapes");
 				for (int i = 0; i < 10; i++) fprintf(f, " %llu", (unsigned long long)x86sim_shapes[i].exchange(0));
 				fprintf(f, "\n");
@@ -113,6 +278,10 @@ static void x86sim_rpcstats_tick(unsigned number) {
 	}
 	if (x86sim_rpcstats_on && number < 512) x86sim_calls[number]++;
 }
+
+static uint64_t x86sim_rpcstats_t0() {
+	return x86sim_rpcstats_on && latStats ? nowNs() : 0;
+}
 std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Message&& requestMessage) {
 	if (requestMessage.data().size() < sizeof(dserver_rpc_callhdr_t)) {
 		throw std::invalid_argument("Message buffer was too small for call header");
@@ -121,6 +290,8 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	dserver_rpc_callhdr_t* header = reinterpret_cast<dserver_rpc_callhdr_t*>(requestMessage.data().data());
 	std::shared_ptr<Call> result = nullptr;
 	x86sim_rpcstats_tick(header->number);
+	const uint64_t statsT0 = x86sim_rpcstats_t0();
+	const int statsHostPid = statsT0 ? requestMessage.pid() : 0;
 	std::shared_ptr<Process> process = nullptr;
 	std::shared_ptr<Thread> thread = nullptr;
 
@@ -361,6 +532,9 @@ std::shared_ptr<DarlingServer::Call> DarlingServer::Call::callFromMessage(Messag
 	}
 
 	#undef CALL_CASE
+
+	result->_statsT0 = statsT0;
+	result->_statsHostPid = statsHostPid;
 
 	// x86Sim (willi/darlingserver#14): Thread::_s2cPerform() gives mldr's checkin and thread-exit checkout the S2C
 	// signal (mldr's RPC hooks abort on an S2C call); libsystem's (fork child's checkin, exec's checkout) serve it inline.
@@ -2128,6 +2302,7 @@ void DarlingServer::Call::GetExecutablePath::processCall() {
 		if (auto callingProcess = callingThread->process()) {
 			if (auto maybeTargetProcess = processRegistry().lookupEntryByNSID(_body.pid)) {
 				auto targetProcess = *maybeTargetProcess;
+				x86sim_rpcstat_slot(targetProcess == callingProcess ? 467 : 468);
 				auto path = targetProcess->executablePath();
 				auto len = std::min(path.length() + 1, _body.buffer_size);
 				if (!callingProcess->writeMemory((uintptr_t)_body.buffer, path.c_str(), len, &code)) {

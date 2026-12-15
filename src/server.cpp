@@ -648,6 +648,9 @@ struct DTapeHooks {
 // set while the main loop runs a call inline; the loop flushes the outbox itself right afterwards, so no eventfd wakeup is needed
 static thread_local bool runningInline = false;
 
+extern "C" void x86sim_rpcstat_slot(unsigned slot);
+extern "C" int x86sim_rpcstats_on;
+
 DarlingServer::Server::Server(std::string prefix):
 	_prefix(prefix),
 	_socketPath(_prefix + "/.darlingserver.sock"),
@@ -813,7 +816,19 @@ void DarlingServer::Server::start() {
 				}
 			}
 			if (gotCall && _spinNs) {
-				_lastCallNs = monotonicNs();
+				uint64_t xnow = monotonicNs();
+				if (x86sim_rpcstats_on) {
+					// rpcstats: 469 batches a spin caught, 479 batches that woke the loop; the time since the last batch,
+					// log2 us, in 470-478 (caught) and 480-495 (woke)
+					uint64_t gap = (xnow - _lastCallNs) / 1000;
+					unsigned b = 0;
+					for (uint64_t g = gap; g && b < (_xSpinArmed ? 8u : 15u); g >>= 1) {
+						b++;
+					}
+					x86sim_rpcstat_slot(_xSpinArmed ? 469 : 479);
+					x86sim_rpcstat_slot((_xSpinArmed ? 470 : 480) + b);
+				}
+				_lastCallNs = xnow;
 			}
 		}
 
@@ -854,6 +869,10 @@ void DarlingServer::Server::start() {
 
 		// x86Sim: right after a call, look again without sleeping (see _spinNs)
 		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
+		if (x86sim_rpcstats_on && _xSpinArmed && !spinning) {
+			x86sim_rpcstat_slot(499); // rpcstats: a spin window ended with nothing
+		}
+		_xSpinArmed = spinning;
 
 		// While the main loop believes the socket is full it waits for an EPOLLOUT edge, which is not promised after
 		// ENOBUFS or ENOMEM, and can be missed when another thread sends the queued replies and the loop is left with
@@ -865,6 +884,11 @@ void DarlingServer::Server::start() {
 		}
 
 		int ret = epoll_wait(_epollFD, events, 16, spinning ? 0 : sendRetryMs);
+		if (x86sim_rpcstats_on) {
+			// rpcstats: 460 waits, 461 spin looks that found nothing, 466 send-retry timeouts
+			x86sim_rpcstat_slot(460);
+			if (ret == 0) x86sim_rpcstat_slot(spinning ? 461 : 466);
+		}
 
 		if (!spinning && sendRetryMs >= 0) {
 			// retry on every wake-up, not only on a timeout: other events can come more often than the retry time
@@ -898,6 +922,7 @@ void DarlingServer::Server::start() {
 
 			if (event->data.ptr == this) {
 				if (event->events & EPOLLIN) {
+					x86sim_rpcstat_slot(465); // rpcstats: the socket is readable
 					_canRead = true;
 				}
 
@@ -906,10 +931,12 @@ void DarlingServer::Server::start() {
 					_setListenerWriteInterest(false);
 				}
 			} else if (event->data.ptr == &_wakeupFD) {
+				x86sim_rpcstat_slot(463); // rpcstats: eventfd
 				_wakeupFired = true;
 				// we allow the loop to go back to the top and try to send some messages
 				// (if _canWrite is true, the eventfd will be reset; otherwise, there's no point in resetting it)
 			} else if (event->data.ptr == &_timerFD) {
+				x86sim_rpcstat_slot(462); // rpcstats: timerfd
 				std::unique_lock lock(_timerLock);
 				uint64_t expirations = 0;
 
@@ -938,6 +965,7 @@ void DarlingServer::Server::start() {
 				// dtape_timer_fired() calls duct-taped functions that may need to wait (briefly), so it needs to be called in a microthread
 				Thread::kernelAsync(dtape_timer_fired);
 			} else {
+				x86sim_rpcstat_slot(464); // rpcstats: a monitor
 				Monitor* monitor = static_cast<Monitor*>(event->data.ptr);
 				std::shared_ptr<Monitor> aliveMonitor = nullptr;
 

@@ -53,6 +53,11 @@ namespace DarlingServer {
 		// x86Sim (willi/darlingserver#14): set by callFromMessage()
 		bool _madeByMldr = false;
 
+		// rpcstats (call.cpp): when the call arrived and from which host PID; 0 while the stats are off
+		uint64_t _statsT0 = 0;
+		int _statsHostPid = 0;
+		void _statsReplied() const;
+
 		static DarlingServer::Log rpcReplyLog;
 
 		static void sendReply(Message&& reply);

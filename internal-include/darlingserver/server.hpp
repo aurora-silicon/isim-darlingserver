@@ -57,6 +57,7 @@ namespace DarlingServer {
 		// DSERVER_SPIN_US in darlingserver's environment sets it (0: always sleep, as before).
 		uint64_t _spinNs = 0;
 		uint64_t _lastCallNs = 0;
+		bool _xSpinArmed = false; // rpcstats: the last wait was a spin look
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;
 		std::mutex _timerLock;
