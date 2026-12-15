@@ -23,6 +23,8 @@
 #include <sys/uio.h>
 #include <cstddef>
 #include <atomic>
+#include <array>
+#include <optional>
 
 #include <darlingserver/logging.hpp>
 #include <darlingserver/duct-tape.h>
@@ -30,6 +32,7 @@
 #include <sys/fcntl.h>
 #include <sys/syscall.h>
 #include <sys/mman.h>
+#include <sys/random.h>
 #include <darlingserver/mach-sq.h>
 #include <darlingserver/kernel-control.hpp>
 #include <darlingserver/kqchan.hpp>
@@ -42,9 +45,15 @@
 #include <darling-config.h>
 #include <kern/cs_blobs.h>
 #include <limits.h>
+#include <endian.h>
+#include <array>
+#include <cstdio>
+#include <cstring>
 #include <list>
 #include <map>
 #include <mutex>
+#include <openssl/hmac.h>
+#include <openssl/rand.h>
 
 static DarlingServer::Log callLog("calls");
 
@@ -474,6 +483,259 @@ void DarlingServer::Call::Checkin::processCall() {
 	_sendReply(code);
 };
 
+// Read through the recorded proc directory rather than reopening a numeric PID or TID.
+// The directory continues to refer to the same Linux task if its ID is reused.
+static std::optional<pid_t> liveProcParent(int procDirectory) {
+	if (procDirectory < 0) {
+		return std::nullopt;
+	}
+	DarlingServer::FD stat(openat(procDirectory, "stat", O_RDONLY | O_CLOEXEC));
+	if (!stat) {
+		return std::nullopt;
+	}
+
+	char buffer[512];
+	ssize_t bytes;
+	do {
+		bytes = read(stat.fd(), buffer, sizeof(buffer) - 1);
+	} while (bytes < 0 && errno == EINTR);
+	if (bytes <= 0) {
+		return std::nullopt;
+	}
+	buffer[bytes] = '\0';
+
+	// comm is parenthesized and can itself contain parentheses.
+	const char* fields = std::strrchr(buffer, ')');
+	char state;
+	pid_t parent;
+	if (!fields || std::sscanf(fields + 1, " %c %d", &state, &parent) != 2 ||
+	    state == 'Z' || state == 'X' || state == 'x') {
+		return std::nullopt;
+	}
+	return parent;
+}
+
+using SpawnBootstrapRight = std::unique_ptr<dtape_spawn_bootstrap_port_t, decltype(&dtape_spawn_bootstrap_release)>;
+
+void DarlingServer::Call::SpawnBootstrapPrepare::processCall() {
+	uint64_t ticket = 0;
+	auto prepare = [&]() -> int {
+		// The arm64 Darwin port-action block holds at most 682 actions in one page.
+		std::array<uint32_t, 682> ports;
+		if (_body.count == 0 || _body.count > ports.size()) {
+			return -EINVAL;
+		}
+		const size_t size = _body.count * sizeof(ports[0]);
+		if (_body.ports == 0 || _body.ports > UINTPTR_MAX - (size - 1)) {
+			return -EFAULT;
+		}
+
+		auto thread = _thread.lock();
+		auto process = thread ? thread->process() : nullptr;
+		if (!process || process->isDead() || thread->id() <= 0 || process->procDirectory() < 0) {
+			return -ESRCH;
+		}
+		auto threadPath = "task/" + std::to_string(thread->id());
+		FD origin(openat(process->procDirectory(), threadPath.c_str(), O_PATH | O_DIRECTORY | O_CLOEXEC));
+		if (!liveProcParent(origin.fd())) {
+			return -ESRCH;
+		}
+
+		// Unlike Process::readMemory, require a complete snapshot before interpreting any names.
+		iovec local{ports.data(), size};
+		iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(_body.ports)), size};
+		ssize_t bytes = process_vm_readv(process->id(), &local, 1, &remote, 1, 0);
+		if (bytes < 0) {
+			return -errno;
+		}
+		if (static_cast<size_t>(bytes) != size) {
+			return -EFAULT;
+		}
+		const bool bigEndian = process->architecture() == Process::Architecture::PPC;
+		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		for (uint32_t index = 0; index < _body.count; ++index) {
+			right.reset();
+			dtape_spawn_bootstrap_port_t* port;
+			uint32_t name = bigEndian ? be32toh(ports[index]) : le32toh(ports[index]);
+			if (!dtape_spawn_bootstrap_copy(name, &port)) {
+				return -EINVAL;
+			}
+			right.reset(port);
+		}
+
+		uint64_t candidate;
+		do {
+			do {
+				bytes = getrandom(&candidate, sizeof(candidate), 0);
+			} while (bytes < 0 && errno == EINTR);
+			if (bytes != static_cast<ssize_t>(sizeof(candidate))) {
+				return bytes < 0 ? -errno : -EIO;
+			}
+		} while (candidate == 0);
+
+		std::unique_lock lock(thread->_rwlock);
+		if (thread->_dead) {
+			return -ESRCH;
+		}
+		if (thread->_spawnBootstrap) {
+			return -EBUSY;
+		}
+		thread->_spawnBootstrap.emplace(Thread::SpawnBootstrap{
+			candidate, right.release(), process->id(), std::move(origin),
+		});
+		ticket = candidate;
+		return 0;
+	};
+	int result = prepare();
+	_sendReply(result, ticket);
+};
+
+void DarlingServer::Call::SpawnBootstrapApply::processCall() {
+	auto apply = [&]() -> int {
+		if (_body.parent_tid <= 0 || _body.ticket == 0) {
+			return -EINVAL;
+		}
+		auto childThread = _thread.lock();
+		auto child = childThread ? childThread->process() : nullptr;
+		auto maybeOrigin = threadRegistry().lookupEntryByNSID(_body.parent_tid);
+		auto origin = maybeOrigin ? *maybeOrigin : nullptr;
+		if (!child || !origin) {
+			return -ESRCH;
+		}
+		if (childThread->nsid() != child->nsid()) {
+			return -EPERM;
+		}
+		const auto reportedParent = liveProcParent(child->procDirectory());
+		if (!reportedParent) {
+			return -ESRCH;
+		}
+		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		std::unique_lock childLock(child->_rwlock);
+		if (child->_dead) {
+			return -ESRCH;
+		}
+		if (!child->_spawnBootstrapEligible) {
+			return -EPERM;
+		}
+		{
+			std::unique_lock originLock(origin->_rwlock);
+			if (origin->_dead) {
+				return -ESRCH;
+			}
+			auto& prepared = origin->_spawnBootstrap;
+			if (!prepared || prepared->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			if (*reportedParent != prepared->originPID) {
+				return -EPERM;
+			}
+			if (!liveProcParent(prepared->origin.fd())) {
+				return -ESRCH;
+			}
+			right.reset(origin->_takeSpawnBootstrapPortLocked());
+		}
+
+		int result = dtape_spawn_bootstrap_set(child->_dtapeTask, right.get());
+		if (result == 0) {
+			child->_spawnBootstrapEligible = false;
+			right.release();
+		}
+		return result;
+	};
+	_sendReply(apply());
+};
+
+void DarlingServer::Call::SpawnBootstrapCancel::processCall() {
+	auto cancel = [&]() -> int {
+		if (_body.ticket == 0) {
+			return -EINVAL;
+		}
+		auto thread = _thread.lock();
+		if (!thread) {
+			return -ESRCH;
+		}
+		SpawnBootstrapRight right(nullptr, dtape_spawn_bootstrap_release);
+		{
+			std::unique_lock lock(thread->_rwlock);
+			if (!thread->_spawnBootstrap) {
+				return 0; // the child already consumed it, or teardown discarded it
+			}
+			if (thread->_spawnBootstrap->ticket != _body.ticket) {
+				return -ENOENT;
+			}
+			right.reset(thread->_takeSpawnBootstrapPortLocked());
+		}
+		return 0;
+	};
+	_sendReply(cancel());
+};
+
+static int watchExecCheckout(const std::shared_ptr<DarlingServer::Process>& process, DarlingServer::Thread& thread,
+		int& pipe,
+		bool managed, std::optional<bool> datalessPolicy, uint64_t& generation) {
+	using namespace DarlingServer;
+
+	int flags = fcntl(pipe, F_GETFL);
+	if (flags < 0 || fcntl(pipe, F_SETFL, flags | O_NONBLOCK) < 0) {
+		return -errno;
+	}
+
+	auto fd = std::make_shared<FD>(pipe);
+	pipe = -1;
+	auto checkout = process->noteExecCheckout(managed, datalessPolicy);
+	if (!checkout) {
+		return -EBUSY;
+	}
+	generation = *checkout;
+	thread.discardSpawnBootstrapPort();
+
+	// Record checkout before replying, so the new image can check in before the
+	// monitor handles the old image's exec pipe.
+	std::weak_ptr<Process> weakProcess = process;
+	Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp,
+		false, true, [fd, weakProcess, managed, generation](std::shared_ptr<Monitor> monitor, Monitor::Event) {
+			Server::sharedInstance().removeMonitor(monitor);
+			auto process = weakProcess.lock();
+			if (!process) {
+				return;
+			}
+
+			char failure;
+			int result = read(fd->fd(), &failure, sizeof(failure));
+			if (result < 0) {
+				throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
+			}
+			if (result > 0) {
+				process->noteExecFailed(generation, managed);
+			} else if (!managed) {
+				process->notifyDead();
+			}
+		}));
+	return 0;
+}
+
+void DarlingServer::Call::DatalessExecCheckout::processCall() {
+	int code = -ESRCH;
+	uint64_t generation = 0;
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			code = watchExecCheckout(process, *thread, _body.exec_listener_pipe, true, _body.allow, generation);
+		}
+	}
+	_sendReply(code, generation);
+};
+
+void DarlingServer::Call::DatalessExecCancel::processCall() {
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			process->cancelDatalessExec(_body.generation);
+			_sendReply(0);
+			return;
+		}
+	}
+	_sendReply(-ESRCH);
+};
+
 void DarlingServer::Call::Checkout::processCall() {
 	int code = 0;
 	bool threadDied = false;
@@ -481,67 +743,9 @@ void DarlingServer::Call::Checkout::processCall() {
 	if (auto thread = _thread.lock()) {
 		if (auto process = thread->process()) {
 			if (_body.exec_listener_pipe >= 0) {
-				// this is actually an execve;
-				// let's monitor the FD we got
-
-				// make it non-blocking
-				int flags = fcntl(_body.exec_listener_pipe, F_GETFL);
-				if (flags < 0) {
-					code = -errno;
-				} else {
-					flags |= O_NONBLOCK;
-					if (fcntl(_body.exec_listener_pipe, F_SETFL, flags) < 0) {
-						code = -errno;
-					} else {
-						// now monitor it
-						auto fd = std::make_shared<FD>(_body.exec_listener_pipe);
-						_body.exec_listener_pipe = -1; // the FD instance now owns the descriptor
-
-						auto replacingWithDarlingProcess = _body.executing_macho;
-
-						// record it before the reply lets the client exec: the new image's main-thread check-in
-						// then always finds it, however late the pipe's hangup is handled (Process::notifyCheckin)
-						if (replacingWithDarlingProcess) {
-							process->noteExecCheckout();
-						}
-
-						std::weak_ptr<Process> weakProcess = process;
-						Server::sharedInstance().addMonitor(std::make_shared<Monitor>(fd, Monitor::Event::HangUp, false, true, [fd, weakProcess, replacingWithDarlingProcess](std::shared_ptr<Monitor> monitor, Monitor::Event events) {
-							Server::sharedInstance().removeMonitor(monitor);
-
-							auto process = weakProcess.lock();
-
-							if (!process) {
-								// the process died...
-								return;
-							}
-
-							char tmp;
-							int result = read(fd->fd(), &tmp, sizeof(tmp));
-
-							if (result < 0) {
-								// we shouldn't even get EAGAIN
-								throw std::system_error(errno, std::generic_category(), "Failed to read from exec listener pipe");
-							}
-
-							if (result == 0) {
-								// the execve succeeded
-								if (!replacingWithDarlingProcess) {
-									// the Darling process was replaced with a non-Darling process
-									// treat it like death
-									process->notifyDead();
-								}
-								// a Darling image's exec was recorded at the checkout; its main-thread check-in
-								// completes it (it may have done so already)
-							} else {
-								// the execve failed (the old image goes on)
-								if (replacingWithDarlingProcess) {
-									process->noteExecFailed();
-								}
-							}
-						}));
-					}
-				}
+				uint64_t generation;
+				code = watchExecCheckout(process, *thread, _body.exec_listener_pipe, _body.executing_macho,
+					std::nullopt, generation);
 			} else {
 				thread->notifyDead();
 				threadDied = true;
@@ -726,6 +930,22 @@ void DarlingServer::Call::StoppedAtStart::processCall() {
 	}
 
 	_sendReply(code, stopped);
+};
+
+void DarlingServer::Call::DatalessMaterialization::processCall() {
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			if (_body.set) {
+				process->setDatalessMaterialization(_body.allow);
+				_sendReply(0, _body.allow);
+			} else {
+				_sendReply(0, process->datalessMaterialization());
+			}
+			return;
+		}
+	}
+
+	_sendReply(-ESRCH, false);
 };
 
 void DarlingServer::Call::TakeSigexcStop::processCall() {
@@ -1046,6 +1266,15 @@ void DarlingServer::Call::FileportMakefd::processCall() {
 
 	// the reply takes ownership of the new descriptor
 	_sendReply(code, fd);
+};
+
+void DarlingServer::Call::WorkIntervalCtl::processCall() {
+	_sendReply(0, dtape_work_interval_ctl(_body.operation, _body.interval, _body.argument, _body.length));
+};
+
+void DarlingServer::Call::WorkIntervalInstance::processCall() {
+	_sendReply(0, dtape_work_interval_instance(_body.phase, _body.interval, _body.start, _body.deadline,
+		_body.finish, _body.complexity));
 };
 
 // one object of a shared message queue region: a sealed memfd the server keeps mapped read-write
@@ -1856,6 +2085,41 @@ void DarlingServer::Call::GetExecutableUuid::processCall() {
 	_sendReply(code);
 };
 
+void DarlingServer::Call::GetProcessUniqueIdentifiers::processCall() {
+	auto thread = _thread.lock();
+	auto caller = thread ? thread->process() : nullptr;
+	if (!caller) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto target = processRegistry().lookupEntryByNSID(_body.pid);
+	if (!target) {
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+
+	auto& process = **target;
+	std::shared_lock lock(process._rwlock);
+	if (!process._dtapeTask) {
+		lock.unlock();
+		_sendReply(-ESRCH, 0, 0, 0);
+		return;
+	}
+	uint64_t uniqueId, parentUniqueId;
+	int32_t pidVersion;
+	dtape_task_get_proc_identifiers(process._dtapeTask, &uniqueId, &parentUniqueId, &pidVersion);
+	auto uuid = process._executableUuid;
+	lock.unlock();
+
+	int error;
+	if (!caller->writeMemory((uintptr_t)_body.uuid, uuid.data(), uuid.size(), &error)) {
+		_sendReply(-error, 0, 0, 0);
+		return;
+	}
+	_sendReply(0, uniqueId, parentUniqueId, pidVersion);
+}
+
 void DarlingServer::Call::GetExecutablePath::processCall() {
 	int code = 0;
 	uint64_t fullLength;
@@ -2271,6 +2535,52 @@ void DarlingServer::Call::CsGetState::processCall() {
 	_sendReply(code);
 };
 
+// XNU's executable boothash binds the selected CodeDirectory to a boot session.
+static int executableHashes(const dserver_cs_state_t& state, dserver_executable_hashes_t& hashes) {
+	// Permissive signature reporting can mark an image valid before it has a CodeDirectory.
+	if (state.status != dserver_cs_status_valid || state.hash_type == 0) {
+		return -ENOENT;
+	}
+
+	// A darlingserver instance serves one boot of the prefix. Keep a random key
+	// for its lifetime so that the same executable sees a stable value across execs.
+	using BootKey = std::array<unsigned char, 32>;
+	static const auto bootKey = []() -> std::optional<BootKey> {
+		BootKey key;
+		if (RAND_bytes(key.data(), key.size()) != 1) {
+			return std::nullopt;
+		}
+		return key;
+	}();
+
+	unsigned char digest[EVP_MAX_MD_SIZE];
+	unsigned int digestSize = 0;
+	if (!bootKey || !HMAC(EVP_sha256(), bootKey->data(), bootKey->size(), state.cdhash, sizeof(state.cdhash),
+	          digest, &digestSize) || digestSize < sizeof(hashes.boothash)) {
+		return -EIO;
+	}
+
+	memcpy(hashes.cdhash, state.cdhash, sizeof(hashes.cdhash));
+	memcpy(hashes.boothash, digest, sizeof(hashes.boothash));
+	return 0;
+};
+
+void DarlingServer::Call::CsGetExecutableHashes::processCall() {
+	int code = -ESRCH;
+
+	if (auto thread = _thread.lock()) {
+		if (auto process = thread->process()) {
+			dserver_executable_hashes_t hashes;
+			code = executableHashes(process->codeSigningState(), hashes);
+			if (code == 0 && !process->writeMemory(_body.hashes, &hashes, sizeof(hashes), &code)) {
+				code = -code;
+			}
+		}
+	}
+
+	_sendReply(code);
+};
+
 void DarlingServer::Call::CsCopyEntitlements::processCall() {
 	int code = 0;
 	uint64_t length = 0;
@@ -2396,6 +2706,20 @@ void DarlingServer::Call::CsVerifyImage::processCall() {
 
 	_sendReply(code, status, flags, codeLimit, pageSizeLog2, libraryValidationOk);
 };
+
+void DarlingServer::Call::CsVerifySimulatorLoader::processCall() {
+	uint64_t signedEnd = 0;
+	auto thread = _thread.lock();
+	auto process = thread ? thread->process() : nullptr;
+	if (!process) {
+		_sendReply(-ESRCH, signedEnd);
+		return;
+	}
+
+	int code = CodeSigning::verifySimulatorLoader(_body.image, _body.image_offset, _body.signature_offset,
+		_body.signature_size, signedEnd);
+	_sendReply(code, signedEnd);
+}
 
 //
 // IOSurface service (see "IOSurface service" in rpc-supplement.h)
