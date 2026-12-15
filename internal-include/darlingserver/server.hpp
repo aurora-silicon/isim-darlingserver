@@ -53,10 +53,18 @@ namespace DarlingServer {
 		bool _wakeupFired = true;
 		// x86Sim: the main loop looks for work without sleeping (epoll_wait with a zero timeout) for _spinNs after the
 		// last call came in, as the next call of a busy client mostly comes within a few microseconds: sleeping and being
-		// woken for it cost about 2 us of a ~5 us call. Default 20 us (about 0.5-1% of a core on an idle phone);
-		// DSERVER_SPIN_US in darlingserver's environment sets it (0: always sleep, as before).
+		// woken for it cost about 2 us of a ~5 us call. Default 20 us; DSERVER_SPIN_US in darlingserver's environment
+		// sets it (0: always sleep, as before).
+		// It only looks while calls keep coming: at least _spinMinBatches batches of calls in this and the previous
+		// ~17 ms (2^24 ns; DSERVER_SPIN_MIN_BATCHES, default 64; 0: after every call). An idle phone makes about 2000
+		// batches a second in short runs (SpringBoard's ~14 every 45 ms): half of the windows after them ended with
+		// nothing, about 1% of a core. A boot or an app launch makes over 10 a millisecond.
 		uint64_t _spinNs = 0;
 		uint64_t _lastCallNs = 0;
+		unsigned _spinMinBatches = 64;
+		uint64_t _spinBucket = 0;
+		unsigned _spinBucketBatches = 0;
+		unsigned _spinPrevBucketBatches = 0;
 		bool _xSpinArmed = false; // rpcstats: the last wait was a spin look
 		int _timerFD;
 		uint64_t _currentTimerDeadline = 0;

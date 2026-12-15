@@ -757,6 +757,9 @@ static uint64_t monotonicNs() {
 #ifndef DSERVER_SPIN_US_DEFAULT
 	#define DSERVER_SPIN_US_DEFAULT 20
 #endif
+#ifndef DSERVER_SPIN_MIN_BATCHES_DEFAULT
+	#define DSERVER_SPIN_MIN_BATCHES_DEFAULT 64
+#endif
 
 // a monitor's callback that throws (a kqchan socket's short message, an unknown number, a thread that has gone) would
 // leave the main loop and end the server: the monitor is dropped instead
@@ -782,6 +785,16 @@ void DarlingServer::Server::start() {
 			}
 		}
 		_spinNs = us * 1000;
+
+		const char* minBatches = getenv("DSERVER_SPIN_MIN_BATCHES");
+		_spinMinBatches = DSERVER_SPIN_MIN_BATCHES_DEFAULT;
+		if (minBatches && *minBatches) {
+			char* end = nullptr;
+			unsigned long v = strtoul(minBatches, &end, 10);
+			if (end && *end == '\0' && v <= 1000) {
+				_spinMinBatches = v;
+			}
+		}
 	}
 
 	Thread::interruptDisable();
@@ -829,6 +842,14 @@ void DarlingServer::Server::start() {
 					x86sim_rpcstat_slot((_xSpinArmed ? 470 : 480) + b);
 				}
 				_lastCallNs = xnow;
+				// batches of calls per ~17 ms bucket (2^24 ns), for the rate the spin needs
+				uint64_t bucket = xnow >> 24;
+				if (bucket != _spinBucket) {
+					_spinPrevBucketBatches = (bucket == _spinBucket + 1) ? _spinBucketBatches : 0;
+					_spinBucket = bucket;
+					_spinBucketBatches = 0;
+				}
+				++_spinBucketBatches;
 			}
 		}
 
@@ -868,7 +889,9 @@ void DarlingServer::Server::start() {
 		struct epoll_event events[16];
 
 		// x86Sim: right after a call, look again without sleeping (see _spinNs)
-		const bool spinning = _spinNs && (monotonicNs() - _lastCallNs) < _spinNs;
+		// (the batch counts are those of the last call's bucket: spinning only happens within _spinNs of it)
+		const bool spinning = _spinNs && _spinBucketBatches + _spinPrevBucketBatches >= _spinMinBatches
+			&& (monotonicNs() - _lastCallNs) < _spinNs;
 		if (x86sim_rpcstats_on && _xSpinArmed && !spinning) {
 			x86sim_rpcstat_slot(499); // rpcstats: a spin window ended with nothing
 		}
@@ -904,6 +927,10 @@ void DarlingServer::Server::start() {
 #if defined(__x86_64__) || defined(__i386__)
 			for (int i = 0; i < 32; i++) {
 				__builtin_ia32_pause();
+			}
+#elif defined(__aarch64__)
+			for (int i = 0; i < 32; i++) {
+				__asm__ __volatile__("yield");
 			}
 #endif
 			continue;
