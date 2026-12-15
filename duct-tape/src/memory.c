@@ -1808,9 +1808,38 @@ static kern_return_t x86sim_vm_map_external(vm_map_t target_map, mach_vm_offset_
 
 	if (!IP_VALID(port)) {
 		// anonymous memory, like mach_vm_allocate
-		addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, dtape_byte_count_to_page_count_round_up(size), prot, hint, memflags);
+		size_t pages = dtape_byte_count_to_page_count_round_up(size);
+		addr = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, pages, prot, hint, memflags);
 		if (!addr) {
 			return KERN_NO_SPACE;
+		}
+		if ((flags & VM_FLAGS_ANYWHERE) && mask && (addr & mask) != 0) {
+			// Over-allocate and trim to satisfy the caller alignment mask (e.g. JSC StructureMemoryManager 512 MB).
+			dtape_hooks->task_free_pages(target_map->dtape_task->context, addr, pages);
+			uintptr_t host_page = (uintptr_t)sysconf(_SC_PAGESIZE);
+			uintptr_t align_mask = mask | (host_page - 1);
+			// Round align_mask up to a power-of-two - 1 if needed, else use mask + 1
+			uintptr_t boundary = align_mask + 1;
+			if (boundary == 0 || (boundary & align_mask) != 0 || size > UINT64_MAX - boundary) {
+				return KERN_NO_SPACE;
+			}
+			size_t alloc_bytes = pages * host_page;
+			size_t over_pages = dtape_byte_count_to_page_count_round_up(alloc_bytes + boundary);
+			uintptr_t raw = dtape_hooks->task_allocate_pages(target_map->dtape_task->context, over_pages, prot, hint, memflags);
+			if (!raw) {
+				return KERN_NO_SPACE;
+			}
+			uintptr_t aligned = (raw + align_mask) & ~align_mask;
+			uintptr_t head = aligned - raw;
+			uintptr_t tail_start = aligned + alloc_bytes;
+			uintptr_t raw_end = raw + over_pages * host_page;
+			if (head > 0) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, raw, head / host_page);
+			}
+			if (raw_end > tail_start) {
+				dtape_hooks->task_free_pages(target_map->dtape_task->context, tail_start, (raw_end - tail_start) / host_page);
+			}
+			addr = aligned;
 		}
 		*address = addr;
 		return KERN_SUCCESS;
