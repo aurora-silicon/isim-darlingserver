@@ -91,7 +91,8 @@ static inline void darling_dserver_makecontext_arm64(ucontext_t* ucp, void (*fun
 // x86Sim: microthread context switches without glibc's rt_sigprocmask per getcontext()/setcontext() (src/fastcontext.cpp)
 extern "C" int dserver_getcontext(ucontext_t* ucp) __attribute__((returns_twice));
 extern "C" int dserver_setcontext(const ucontext_t* ucp);
-#if !DSERVER_ASAN
+// (x86_64 glibc only: other hosts keep their getcontext()/setcontext(), e.g. glibc's on arm64 or libucontext's on Android)
+#if !DSERVER_ASAN && defined(__x86_64__) && defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__BIONIC__)
 #define getcontext dserver_getcontext
 #define setcontext dserver_setcontext
 #endif

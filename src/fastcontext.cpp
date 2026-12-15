@@ -6,8 +6,12 @@
 // a second, a third of all its syscalls. darlingserver never changes its signal mask, so these save and restore only
 // the registers, the x87 environment and MXCSR, exactly like glibc otherwise (same ucontext_t layout, so glibc's
 // makecontext() still works on them; offsets checked below).
+//
+// The code is x86_64 and glibc's ucontext_t layout only; elsewhere thread.cpp uses the C library's functions.
 #include <stddef.h>
 #include <ucontext.h>
+
+#if defined(__x86_64__) && defined(__GLIBC__) && !defined(__ANDROID__) && !defined(__BIONIC__)
 
 #define GREG(r) (offsetof(ucontext_t, uc_mcontext.gregs) + 8 * (r))
 static_assert(GREG(REG_R8) == 40 && GREG(REG_R9) == 48 && GREG(REG_R12) == 72 && GREG(REG_R13) == 80 &&
@@ -76,3 +80,5 @@ __asm__(
 	"	ret\n"
 	".size dserver_setcontext, .-dserver_setcontext\n"
 );
+
+#endif // __x86_64__ && __GLIBC__
