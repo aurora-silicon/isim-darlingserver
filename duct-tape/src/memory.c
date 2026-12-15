@@ -607,6 +607,10 @@ int (copyout)(const void* kernel_addr, user_addr_t user_addr, vm_size_t nbytes) 
 	return (copyoutmap(current_map(), (void*)kernel_addr, user_addr, nbytes) == KERN_SUCCESS) ? 0 : EFAULT;
 };
 
+// arm64: osfmk/arm/pmap.h defines copyinmsg / copyoutmsg as macros over copyin / copyout
+#undef copyinmsg
+#undef copyoutmsg
+
 int copyinmsg(const user_addr_t user_addr, char* kernel_addr, mach_msg_size_t nbytes) {
 	return (copyin)(user_addr, kernel_addr, nbytes);
 };
