@@ -321,6 +321,14 @@ DarlingServer::Thread::~Thread() noexcept(false) {
 	if (_stack.isValid()) {
 		stackPool.free(_stack);
 	}
+	// x86Sim: a thread that died inside an interrupt (its process was killed during a signal handler) still has the
+	// stacks of the calls the interrupts suspended; only `_handleInterruptEnterForCurrentThread()` returned them
+	while (!_interrupts.empty()) {
+		if (_interrupts.top().savedStack.isValid()) {
+			stackPool.free(_interrupts.top().savedStack);
+		}
+		_interrupts.pop();
+	}
 
 	if (!_process) {
 		return;
@@ -1092,7 +1100,9 @@ static void kernelAsyncRunnerThreadWorker(bool permanent, std::shared_ptr<Darlin
 	} while (permanent);
 
 	self = nullptr;
-	DarlingServer::Thread::currentThread()->terminate();
+	// x86Sim: through the raw pointer: `terminate()` never returns, so the shared pointer `currentThread()` returns
+	// would never be destroyed, and the runner never freed (with the stack it ends on). The host running us holds it.
+	DarlingServer::Thread::currentThreadRaw()->terminate();
 	__builtin_unreachable();
 };
 
@@ -2226,6 +2236,7 @@ void DarlingServer::Thread::discardSpawnBootstrapPort() {
 void DarlingServer::Thread::notifyDead() {
 	bool canRelease = false;
 	dtape_spawn_bootstrap_port_t* spawnBootstrap;
+	bool wakeForDeath;
 
 	{
 		std::unique_lock lock(_rwlock);
@@ -2236,6 +2247,12 @@ void DarlingServer::Thread::notifyDead() {
 		threadLog.info() << *this << ": thread dying" << threadLog.endLog;
 		_dead = true;
 		spawnBootstrap = _takeSpawnBootstrapPortLocked();
+		// x86Sim: a kernel thread has neither S2C semaphores nor a spawn bootstrap port, so its death queues no work
+		// but its release. A temporary kernel async runner (`kernelAsync()`) does one job, then dies: when its death
+		// queued two jobs, a burst of more deaths than there are free permanent runners (a process with a dozen
+		// threads killed) started more temporary runners in each round than in the one before, and the rounds went on
+		// after the burst (tests/thread-death-stacks.md).
+		wakeForDeath = spawnBootstrap || _s2cPerformSempahore || _s2cInterruptEnterSemaphore || _s2cReplySempahore;
 
 		// the thread's TSD may be unmapped from now on
 		_cancelMarkedAddress = 0;
@@ -2253,10 +2270,12 @@ void DarlingServer::Thread::notifyDead() {
 	_selfReference = shared_from_this();
 
 	// S2C calls other threads wait for on this one are never answered now
-	kernelAsync([self = shared_from_this(), spawnBootstrap]() {
-		self->_s2cWakeForDeath();
-		dtape_spawn_bootstrap_release(spawnBootstrap);
-	});
+	if (wakeForDeath) {
+		kernelAsync([self = shared_from_this(), spawnBootstrap]() {
+			self->_s2cWakeForDeath();
+			dtape_spawn_bootstrap_release(spawnBootstrap);
+		});
+	}
 
 	dtape_thread_dying(_dtapeThread);
 
@@ -2276,6 +2295,14 @@ bool DarlingServer::Thread::isDead() const {
 
 void DarlingServer::Thread::_dispose() {
 	threadLog.debug() << *this << ": dispose thread context" << threadLog.endLog;
+	// x86Sim: the thread never runs again, so drop the continuation it died in (and any it would have run next). A
+	// temporary kernel async runner's continuation holds a reference on its own thread (see `kernelAsync()`), and it
+	// ends inside it (`terminate()` suspends, never returns): kept, it held the thread, and the 64 KiB stack it
+	// suspended on, forever (tests/thread-death-stacks.md). Moved out and destroyed on return, as the last of them
+	// may destroy this thread. (No lock, as for `_selfReference`: the dead thread doesn't run again.)
+	auto currentContinuation = std::exchange(_currentContinuation, nullptr);
+	auto continuationCallback = std::exchange(_continuationCallback, nullptr);
+	auto interruptedContinuation = std::exchange(_interruptedContinuation, nullptr);
 	_selfReference = nullptr;
 };
 
