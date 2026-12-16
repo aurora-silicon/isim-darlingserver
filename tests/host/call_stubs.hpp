@@ -51,6 +51,7 @@ static void dtape_semaphore_up(dtape_semaphore_t*) {}
 static void dtape_semaphore_retain(dtape_semaphore_t*) {}
 static void dtape_semaphore_release(dtape_semaphore_t*) {}
 static void x86sim_rpcstats_tick(unsigned) {} // x86Sim: RPC counters (call.cpp)
+static uint64_t x86sim_rpcstats_t0() { return 0; } // x86Sim: per-call latency, off in the tests
 namespace DarlingServer {
 	struct Log {
 		enum class Type { Debug = 1, Info = 2, Warning = 3, Error = 4 };
@@ -199,6 +200,9 @@ namespace DarlingServer {
 		enum class Number { InterruptEnter, Other };
 		virtual ~Call() = default;
 		bool _madeByMldr = false;
+		// x86Sim RPC statistics (call.hpp): callFromMessage() stores the call's start time and host pid
+		uint64_t _statsT0 = 0;
+		int _statsHostPid = 0;
 		Number number() const { return Number::Other; }
 		void processCall() {}
 		// the reply sent to a call refused before it entered a thread slot
